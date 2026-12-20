@@ -23,7 +23,7 @@ GitHub issues are disabled on this repository, so this file is the Next-Update l
 | 8 | Separate updater | PASS | `apps/soundcraft-updater` ships as `solara-updater.exe` (`package.ps1:116-119`): waits for the app, names a busy process and PID, swaps, relaunches. R7-tested in PR #19. |
 | 9 | Headless / silent install | PASS (unverified run) | WiX MSI from `packaging/windows/soundcraft.wxs` accepts `msiexec /i solara-<v>-windows-x64.msi /qn` (per-user) or `/qn ALLUSERS=1` (everyone); `packaging/windows/INSTALLATION.md:7` documents silent machine updates with `ALLUSERS=1`. Portable zip needs no install. No silent install run on R7 is recorded. |
 | 10 | First-run wizard | PASS | `crates/ui-egui/src/modes.rs:1392` `first_run()` shows "Welcome to Solara" with the six modes, Pro Tools-style pre-picked, on a fresh install (no saved UI prefs); called from `crates/ui-egui/src/app.rs:408`. R7-tested in PR #18. |
-| 11 | Registration / manifest / registry | **FAIL** | AI-Vault `programs/DAWs/solara/app-manifest.json` on main is the Nov 11 pointer (`entry: null`, `release: null`, "No build exists yet"); the refresh is AI-Vault PR #466, open and unmerged since 2026-11-17. Notion "ZeeCreations Software" row Solara: Download = `arpeggi5150/Solara/releases/latest` (that repo has 0 releases; real builds are in `arpeggi5150/Solara-Releases`), Platforms = Windows only, Status "In Progress". `publish.yml` has no register-on-publish step (manifest + Projects row + registry read-back). |
+| 11 | Registration / manifest / registry | **FAIL** | AI-Vault `programs/DAWs/solara/app-manifest.json` on main is the Nov 11 pointer (`entry: null`, `release: null`, "No build exists yet"); the refresh is AI-Vault PR #466, open and unmerged since 2026-11-17. Notion "ZeeCreations Software" row Solara: Download = `arpeggi5150/Solara/releases/latest` (that repo has 0 releases; real builds are in `arpeggi5150/Solara-Releases`), Platforms = Windows only, Status "In Progress". Notion "Projects" has two Solara rows; one still says Publish Status "No build yet". `publish.yml` has no register-on-publish step (manifest + Projects row + registry read-back). |
 | 12 | Master Board push | **FAIL** (blocked) | See "Blockers". |
 
 ## Fix steps for each FAIL (next update)
@@ -52,7 +52,7 @@ None of these removes or renames a feature.
 
 **F11 — Registration**
 1. Refresh and merge AI-Vault PR #466: `entry` = `solara.exe`, `release` = `arpeggi5150/Solara-Releases` tag `v0.1.0`, `install` from the portable zip or MSI, `version` 0.1.0, platforms as published.
-2. Fix the Notion "ZeeCreations Software" row: Download → `https://github.com/arpeggi5150/Solara-Releases/releases/latest`, Status → Current (0.1.0 is published).
+2. Fix the Notion "ZeeCreations Software" row: Download → `https://github.com/arpeggi5150/Solara-Releases/releases/latest`, Status → Current (0.1.0 is published). In Notion "Projects", merge the two Solara rows into one and set Publish Status to "Public build live", Public Repo to Solara-Releases.
 3. Add a register-on-publish step to `publish.yml` (ZeeCreations/shared-workflows register step: manifest + Projects row + registry sync, with read-back, and fail the run if the manifest is missing). Same CI-change OK as F6.
 
 ## Blockers (exact)
