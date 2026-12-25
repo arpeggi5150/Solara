@@ -115,7 +115,7 @@ jobs:
           VERSION: ${{ steps.tag.outputs.version }}
         run: |
           tags=$(gh api "repos/$RELEASES_REPO/releases?per_page=30" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' || true)
-          prev=$(printf '%s\n' $tags | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' \
+          prev=$(printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' \
             | awk -v cur="$VERSION" '{ split($0,a,"."); split(cur,b,"."); if (a[1]<b[1] || (a[1]==b[1] && (a[2]<b[2] || (a[2]==b[2] && a[3]<b[3])))) print }' \
             | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
           if [ -z "$prev" ]; then echo "No earlier release in $RELEASES_REPO: no delta this time."; exit 0; fi
