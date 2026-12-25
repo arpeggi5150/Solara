@@ -9,6 +9,14 @@
 # Contents read + write on arpeggi5150/Solara-Releases only). The workflow never falls back to
 # GITHUB_TOKEN, so it can only ever publish to Solara-Releases, never to this repo.
 #
+# Since 2026-12-25 (owner-approved audit fixes, docs/audit/zeecreations-standards-2026-12-20.md):
+# - each Windows release also carries a delta update from the previous Solara-Releases release
+#   (delta.json, delta.json.sha256 and its payloads), made by package.ps1 -DeltaFrom;
+# - the browser version (solara-web-<version>.zip) is built and published with it;
+# - the macOS DMG is built on every run, and published once AI-Vault has a Mac runner for the
+#   central Registrar's runner-scope gate (repository variable PUBLISH_MAC = true).
+# A pull request that changes this file runs every build without publishing anything.
+#
 # Separate from release.yml (the upstream multi-platform draft pipeline on the `release`
 # branch), which needs the shared craft workflows and signing secrets this fork does not have.
 name: Publish
@@ -16,6 +24,8 @@ name: Publish
 on:
   push:
     tags: ["v*"]
+  pull_request:
+    paths: [".github/workflows/publish.yml"]
   workflow_dispatch:
     inputs:
       tag:
@@ -27,8 +37,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: publish-solara
-  cancel-in-progress: false
+  group: publish-solara-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   # The one place the destination is named. Guarded below: nothing else is ever published to.
@@ -43,8 +53,12 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
+      prev_tag: ${{ steps.prev.outputs.prev_tag }}
+      prev_version: ${{ steps.prev.outputs.prev_version }}
+      publish: ${{ github.event_name != 'pull_request' }}
     steps:
       - name: Check that the upload token secret is set
+        if: github.event_name != 'pull_request'
         env:
           TOKEN: ${{ secrets.SOLARA_RELEASES_TOKEN }}
         run: |
@@ -67,7 +81,7 @@ jobs:
             echo "::error::Could not read [workspace.package] version from Cargo.toml."
             exit 1
           fi
-          if [ "$EVENT" = "push" ]; then tag="$REF_NAME"; else tag="${INPUT_TAG:-v$version}"; fi
+          if [ "$EVENT" = "push" ]; then tag="$REF_NAME"; elif [ "$EVENT" = "pull_request" ]; then tag="v$version"; else tag="${INPUT_TAG:-v$version}"; fi
           if [ "$tag" != "v$version" ]; then
             echo "::error title=Tag does not match the version::Tag $tag does not match Cargo.toml version $version (expected v$version). Nothing was published."
             exit 1
@@ -76,6 +90,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Publishing Solara $version as $tag to $RELEASES_REPO"
       - name: Check the token reaches the target and the release is new
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ secrets.SOLARA_RELEASES_TOKEN }}
           TAG: ${{ steps.tag.outputs.tag }}
@@ -92,9 +107,24 @@ jobs:
             echo "::error title=Release already exists::$RELEASES_REPO already has a release $TAG. Published releases are never replaced: bump the version (cargo xtask version set) instead."
             exit 1
           fi
+      # The newest published release that is older than this one: the delta update starts from it.
+      - name: Find the previous release (the delta's starting version)
+        id: prev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.tag.outputs.version }}
+        run: |
+          tags=$(gh api "repos/$RELEASES_REPO/releases?per_page=30" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' || true)
+          prev=$(printf '%s\n' $tags | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed 's/^v//' \
+            | awk -v cur="$VERSION" '{ split($0,a,"."); split(cur,b,"."); if (a[1]<b[1] || (a[1]==b[1] && (a[2]<b[2] || (a[2]==b[2] && a[3]<b[3])))) print }' \
+            | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+          if [ -z "$prev" ]; then echo "No earlier release in $RELEASES_REPO: no delta this time."; exit 0; fi
+          echo "prev_tag=v$prev" >> "$GITHUB_OUTPUT"
+          echo "prev_version=$prev" >> "$GITHUB_OUTPUT"
+          echo "Delta update from $prev"
 
-  build-and-publish:
-    name: Build Windows x64 and publish
+  windows:
+    name: Build Windows x64 (MSI, portable zip, delta update)
     needs: preflight
     runs-on: windows-latest
     timeout-minutes: 90
@@ -116,17 +146,49 @@ jobs:
           dotnet tool install --tool-path $tools wix --version 5.0.2
           if ($LASTEXITCODE -ne 0) { throw 'WiX installation failed.' }
           $tools >> $env:GITHUB_PATH
-      - name: Build the MSI and portable zip
+      # The previous release's install files (the same four the MSI installs), from its portable zip.
+      - name: Get the previous release's files for the delta
+        id: prev
+        if: needs.preflight.outputs.prev_version != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREV_TAG: ${{ needs.preflight.outputs.prev_tag }}
+          PREV_VERSION: ${{ needs.preflight.outputs.prev_version }}
+        run: |
+          $dl = Join-Path $env:RUNNER_TEMP 'prev-dl'
+          $old = Join-Path $env:RUNNER_TEMP 'prev-install'
+          New-Item -ItemType Directory -Force -Path $dl, $old | Out-Null
+          $zipName = "solara-$env:PREV_VERSION-windows-x64-portable.zip"
+          gh release download $env:PREV_TAG --repo $env:RELEASES_REPO --pattern $zipName --dir $dl
+          if ($LASTEXITCODE -ne 0) { throw "could not download $zipName from $env:RELEASES_REPO $env:PREV_TAG" }
+          Expand-Archive -Path (Join-Path $dl $zipName) -DestinationPath (Join-Path $dl 'x')
+          foreach ($f in 'solara.exe', 'solara-cli.exe', 'solara-updater.exe', 'NOTICE') {
+            $hit = Get-ChildItem -Path (Join-Path $dl 'x') -Recurse -File -Filter $f | Select-Object -First 1
+            if ($hit) { Copy-Item $hit.FullName (Join-Path $old $f) }
+          }
+          if (-not (Test-Path (Join-Path $old 'solara.exe'))) { throw "$zipName has no solara.exe" }
+          Get-ChildItem $old | Format-Table Name, Length
+          "dir=$old" >> $env:GITHUB_OUTPUT
+      - name: Build the MSI, portable zip and delta update
         shell: pwsh
         env:
           DIST: ${{ github.workspace }}\dist\release
           SOUNDCRAFT_BUILD_SHA: ${{ github.sha }}
-        run: ./packaging/windows/package.ps1 -Arch x64
+          PREV_DIR: ${{ steps.prev.outputs.dir }}
+          PREV_VERSION: ${{ needs.preflight.outputs.prev_version }}
+        run: |
+          if ($env:PREV_DIR) {
+            ./packaging/windows/package.ps1 -Arch x64 -DeltaFrom $env:PREV_DIR -DeltaFromVersion $env:PREV_VERSION
+          } else {
+            ./packaging/windows/package.ps1 -Arch x64
+          }
       - name: Check the files and write SHA256SUMS.txt
         id: files
         shell: pwsh
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          PREV_VERSION: ${{ needs.preflight.outputs.prev_version }}
         run: |
           $dist = Join-Path $env:GITHUB_WORKSPACE 'dist\release'
           $msi = Join-Path $dist "solara-$env:VERSION-windows-x64.msi"
@@ -144,35 +206,145 @@ jobs:
           "msi=$msi" >> $env:GITHUB_OUTPUT
           "zip=$zip" >> $env:GITHUB_OUTPUT
           "sums=$sums" >> $env:GITHUB_OUTPUT
+          # The delta update: delta.json, delta.json.sha256 and the payloads, as release files.
+          $delta = ''
+          if ($env:PREV_VERSION) {
+            $delta = Join-Path $dist "solara-$env:VERSION-windows-x64-delta-from-$env:PREV_VERSION"
+            if (-not (Test-Path (Join-Path $delta 'delta.json'))) { throw "package.ps1 did not write $delta\delta.json" }
+            $hash = (Get-FileHash -Algorithm SHA256 (Join-Path $delta 'delta.json')).Hash.ToLower()
+            [IO.File]::WriteAllText((Join-Path $delta 'delta.json.sha256'), "$hash`n")
+            Get-ChildItem $delta | Format-Table Name, Length
+          }
+          # One flat folder for the publish job: the installers, then the delta's files beside them.
+          $out = Join-Path $env:GITHUB_WORKSPACE 'dist\publish'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item $msi, $zip $out
+          if ($delta) { Copy-Item (Join-Path $delta '*') $out }
+          "out=$out" >> $env:GITHUB_OUTPUT
+      - name: Keep the Windows files for the publish step
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows
+          path: ${{ steps.files.outputs.out }}
+          if-no-files-found: error
+          retention-days: 7
+
+  # The browser version: a static site in solara-web-<version>.zip (packaging/web/README.md).
+  web:
+    name: Build the web version
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust with the wasm target, and trunk
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+          curl -fsSL https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Build and zip
+        env:
+          SOUNDCRAFT_BUILD_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          packaging/web/package.sh
+          cp "dist/release/soundcraft-web-$VERSION.zip" "dist/release/solara-web-$VERSION.zip"
+          test "$(stat -c %s "dist/release/solara-web-$VERSION.zip")" -gt 1000000
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: web
+          path: dist/release/solara-web-${{ needs.preflight.outputs.version }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  # Solara.app on a DMG (universal, ad-hoc signed: no Apple certificate yet).
+  macos:
+    name: Build the macOS DMG
+    needs: preflight
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust for both Mac architectures
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --target aarch64-apple-darwin --target x86_64-apple-darwin
+          rustup default stable
+      - name: Build the DMG
+        env:
+          SOUNDCRAFT_BUILD_SHA: ${{ github.sha }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          packaging/macos/package.sh --arch universal
+          cp "dist/release/soundcraft-$VERSION-macos-universal.dmg" "dist/release/solara-$VERSION-macos-universal.dmg"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos
+          path: dist/release/solara-${{ needs.preflight.outputs.version }}-macos-universal.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish to Solara-Releases
+    needs: [preflight, windows, web, macos]
+    if: needs.preflight.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: files
+          merge-multiple: true
       - name: Publish to Solara-Releases
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.SOLARA_RELEASES_TOKEN }}
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
-          MSI: ${{ steps.files.outputs.msi }}
-          ZIP: ${{ steps.files.outputs.zip }}
-          SUMS: ${{ steps.files.outputs.sums }}
+          PREV_VERSION: ${{ needs.preflight.outputs.prev_version }}
+          PUBLISH_MAC: ${{ vars.PUBLISH_MAC }}
           SOURCE: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
-          if (-not $env:GH_TOKEN) { throw 'The repository secret SOLARA_RELEASES_TOKEN is missing; nothing was published.' }
-          if ($env:RELEASES_REPO -ne 'arpeggi5150/Solara-Releases') { throw "Refusing to publish to $env:RELEASES_REPO" }
-          $notes = @"
-          Solara $env:VERSION for Windows 10 and 11 (x64).
+          set -euo pipefail
+          [ -n "$GH_TOKEN" ] || { echo "::error::The repository secret SOLARA_RELEASES_TOKEN is missing; nothing was published."; exit 1; }
+          [ "$RELEASES_REPO" = "arpeggi5150/Solara-Releases" ] || { echo "::error::Refusing to publish to $RELEASES_REPO"; exit 1; }
+          cd files
+          ls -la
+          msi="solara-$VERSION-windows-x64.msi"; zip="solara-$VERSION-windows-x64-portable.zip"; web="solara-web-$VERSION.zip"; dmg="solara-$VERSION-macos-universal.dmg"
+          assets=("$msi" "$zip" "$web")
+          mac_line="- macOS: not published yet (the DMG builds; it is published once the Mac runner check is in place)."
+          if [ "$PUBLISH_MAC" = "true" ]; then assets+=("$dmg"); mac_line="- \`$dmg\`: macOS 11 or later (Apple silicon and Intel). Not notarized yet: right-click > Open the first time."; fi
+          # SHA256SUMS.txt covers every published installer.
+          sha256sum "${assets[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          delta_line=""
+          if [ -n "$PREV_VERSION" ]; then
+            [ -f delta.json ] && [ -f delta.json.sha256 ] || { echo "::error::delta.json or delta.json.sha256 is missing"; exit 1; }
+            payloads=$(python3 -c 'import json; print("\n".join(f["payload"]["name"] for f in json.load(open("delta.json"))["files"] if f.get("payload")))')
+            for p in $payloads; do [ -f "$p" ] || { echo "::error::delta payload $p is missing"; exit 1; }; assets+=("$p"); done
+            assets+=(delta.json delta.json.sha256)
+            delta_line="- \`delta.json\` (+ \`delta.json.sha256\` and its payloads): the update from $PREV_VERSION, only the files that changed."
+          fi
+          assets+=(SHA256SUMS.txt)
+          cat > notes.md <<NOTES
+          Solara $VERSION.
 
-          - ``solara-$env:VERSION-windows-x64.msi``: installer.
-          - ``solara-$env:VERSION-windows-x64-portable.zip``: no install, unzip and run ``solara.exe``.
-          - ``SHA256SUMS.txt``: checksums for both.
+          - \`$msi\`: Windows 10 and 11 (x64) installer. Silent: \`msiexec /i $msi /qn\`.
+          - \`$zip\`: Windows, no install: unzip and run \`solara.exe\`.
+          - \`$web\`: the browser version, a static site (see HOSTING.md inside).
+          $mac_line
+          $delta_line
+          - \`SHA256SUMS.txt\`: checksums for the installers.
 
-          The files are not code-signed yet, so Windows SmartScreen may ask before the first run.
+          The Windows files are not code-signed yet, so Windows SmartScreen may ask before the first run.
 
-          Built from $env:SOURCE@$env:SHA.
-          "@
-          $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
-          [IO.File]::WriteAllText($notesFile, $notes)
-          gh release create $env:TAG $env:MSI $env:ZIP $env:SUMS --repo $env:RELEASES_REPO --title "Solara $env:VERSION" --notes-file $notesFile --latest
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed; check that SOLARA_RELEASES_TOKEN has Contents read + write on $env:RELEASES_REPO" }
-          $url = gh release view $env:TAG --repo $env:RELEASES_REPO --json url --jq .url
-          "Published: $url" >> $env:GITHUB_STEP_SUMMARY
-          Write-Output "Published: $url"
+          Built from $SOURCE@$SHA.
+          NOTES
+          sed -i 's/^          //' notes.md
+          gh release create "$TAG" "${assets[@]}" --repo "$RELEASES_REPO" --title "Solara $VERSION" --notes-file notes.md --latest
+          url=$(gh release view "$TAG" --repo "$RELEASES_REPO" --json url --jq .url)
+          echo "Published: $url" | tee -a "$GITHUB_STEP_SUMMARY"
