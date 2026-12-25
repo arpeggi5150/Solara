@@ -2,9 +2,9 @@
 
 use crate::SoundApp;
 
-/// Solara has no release feed of its own yet, and the update library still points at the upstream
-/// Solara releases. Until Solara publishes releases, the menu item is hidden and the
-/// `app.checkForUpdates` command refuses; the desktop app does not check at start either.
+/// The craft-update library reads the upstream suite's releases, not Solara's, so it stays off.
+/// Solara's own updates (Solara-Releases, delta first) are [`crate::release_feed`]: the Update
+/// button on the menu bar, Check for Updates…, and `app.checkForUpdates` all use it.
 pub const UPDATE_CHECKS_ENABLED: bool = false;
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -7,7 +7,7 @@
 /// Solara as craft-update knows it, with its 128 px icon and accent colour: the update
 /// prompt shows both, and an AppImage's menu entry gets the icon. The name, tagline and maker are
 /// Solara's; the id stays the upstream one (`soundcraft`), the stem of the package and asset names.
-/// Update checks are off ([`updates_ui::UPDATE_CHECKS_ENABLED`]) until Solara publishes releases.
+/// craft-update stays off ([`updates_ui::UPDATE_CHECKS_ENABLED`]); Solara updates from its own releases ([`release_feed`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     icon_png: Some(include_bytes!("../../../assets/app-icon/hicolor/128x128/apps/ai.storyteller.soundcraft.png")),
@@ -43,6 +43,7 @@ pub mod panels;
 pub mod preferences;
 pub mod pt_layout;
 pub mod reaper_layout;
+pub mod release_feed;
 pub mod routing_matrix;
 pub mod shortcuts;
 mod splash;
@@ -456,6 +457,7 @@ pub struct SoundApp {
     pub dialogs: dialogs::Dialogs,
     pub(crate) updates_rt: updates_ui::Runtime,
     pub(crate) delta_rt: delta_update::Runtime,
+    pub(crate) feed_rt: release_feed::Runtime,
     /// Folder for the SolPlugs package record and downloads (native apps set it).
     pub package_dir: Option<std::path::PathBuf>,
     pub(crate) packages_rt: packages_ui::Runtime,

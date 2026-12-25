@@ -307,6 +307,11 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     // The mode toggle, top right: the current mode's logo, all six a click away.
                     crate::modes::toggle(app, ui);
                     ui.add_space(6.0);
+                    // One-touch Update: Solara's own releases (release_feed).
+                    if !cfg!(target_arch = "wasm32") {
+                        crate::release_feed::menu_button(app, ui);
+                        ui.add_space(6.0);
+                    }
                     ui.label(egui::RichText::new(title).color(t.text_dim));
                 });
             });
@@ -327,7 +332,7 @@ fn catalog_menus(app: &mut SoundApp, ui: &mut egui::Ui) {
             if ui.add_enabled(preferences_enabled, egui::Button::new("Preferences...")).clicked() {
                 let _ = app.run("setup.preferences", json!({"value": true}));
             }
-            if crate::updates_ui::UPDATE_CHECKS_ENABLED && ui.button("Check for Updates…").clicked() {
+            if (crate::updates_ui::UPDATE_CHECKS_ENABLED || !cfg!(target_arch = "wasm32")) && ui.button("Check for Updates…").clicked() {
                 let _ = app.run("app.checkForUpdates", json!({}));
             }
             if ui.button("SolPlugs Packages…").clicked() {
@@ -656,11 +661,16 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     };
     let r = match id {
         "app.checkForUpdates" | "help.checkForUpdates" => {
-            if !crate::updates_ui::UPDATE_CHECKS_ENABLED {
-                return Some(Err("update checks are off in this build".into()));
+            if crate::updates_ui::UPDATE_CHECKS_ENABLED {
+                crate::updates_ui::check(app);
+                return Some(Ok(json!({})));
             }
-            crate::updates_ui::check(app);
-            json!({})
+            if cfg!(target_arch = "wasm32") {
+                return Some(Err("update checks are off in the web browser".into()));
+            }
+            // Solara's own releases: the same check as the Update button on the menu bar.
+            crate::release_feed::check(app);
+            json!({"source": crate::release_feed::RELEASES_REPO})
         }
         "window.mix" if crate::pt_layout::active(app) && !app.ui.mix_separate => {
             // The Pro Tools-style layout shows Mix under Edit.

@@ -1051,7 +1051,7 @@ fn menu_item(app: &mut SoundApp, ui: &mut Ui, item: &Item) {
                 app.ui.show_about = true;
                 ui.close();
             }
-            if crate::updates_ui::UPDATE_CHECKS_ENABLED && ui.button("Check for Updates…").clicked() {
+            if (crate::updates_ui::UPDATE_CHECKS_ENABLED || !cfg!(target_arch = "wasm32")) && ui.button("Check for Updates…").clicked() {
                 let _ = app.run("app.checkForUpdates", json!({}));
                 ui.close();
             }

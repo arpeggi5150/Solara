@@ -568,6 +568,16 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             Err(e) => err(e),
         },
         "app.delta_update.status" => ok(crate::delta_update::status(app)),
+        "app.release_check" => {
+            crate::release_feed::check(app);
+            ok(crate::release_feed::status(app))
+        }
+        "app.release_check.status" => ok(crate::release_feed::status(app)),
+        "app.release_check.click" => {
+            let ctx = ctx.clone();
+            crate::release_feed::click(app, &ctx);
+            ok(crate::release_feed::status(app))
+        }
         "app.packages"
         | "app.packages.refresh"
         | "app.packages.install"
