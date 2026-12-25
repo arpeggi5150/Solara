@@ -1,6 +1,6 @@
 # Delta updates
 
-_Updated 2026-11-17._
+_Updated 2026-12-25._
 
 Solara updates by downloading and installing only what changed between two versions, never the
 whole installer. This page is the design, the file format and how to make and test a delta.
@@ -78,10 +78,13 @@ With Solara started with `--control <port>` (or `SOLARA_CONTROL_PORT`):
 
 ## Where releases live
 
-Solara's own releases are the GitHub releases of `arpeggi5150/Solara`. There is no delta feed yet:
-no release publishes `delta.json`, and the app has no feed URL built in. Command Center installs
-Solara 0.1.0 from an AI-Vault release that packs `soundcraft.exe`, so a delta made from the MSI's
-file names does not apply to that copy (the updater refuses it, since the files don't match).
+Solara's releases are in `arpeggi5150/Solara-Releases`. From the release after v0.1.1, each one
+also carries the delta update from the previous release: `publish.yml` downloads the previous
+portable zip, takes its four install files and runs `package.ps1 -DeltaFrom`, then publishes
+`delta.json`, `delta.json.sha256` and the payloads as files of the same release. So the feed for an
+update to version X is `https://github.com/arpeggi5150/Solara-Releases/releases/download/vX/delta.json`.
+Command Center's old AI-Vault copy packs `soundcraft.exe`, so a delta made from the MSI's file
+names does not apply to it (the updater refuses it, since the files don't match).
 
 ## Known limits
 
