@@ -259,6 +259,7 @@ fn main() -> eframe::Result {
                 if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
             let mut app = SoundApp::new(engine, player, services());
             app.set_startup_update_check(soundcraft_ui_egui::updates_ui::UPDATE_CHECKS_ENABLED);
+            app.set_release_check_at_start(true);
             app.set_splash(true);
             app.set_bring_to_front(true);
             app.set_system_fonts(env.system_fonts());

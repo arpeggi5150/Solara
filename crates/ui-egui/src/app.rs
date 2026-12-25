@@ -80,6 +80,7 @@ impl SoundApp {
             dialogs: dialogs::Dialogs::default(),
             updates_rt: updates_ui::Runtime::default(),
             delta_rt: crate::delta_update::Runtime::default(),
+            feed_rt: crate::release_feed::Runtime::default(),
             package_dir: None,
             packages_rt: crate::packages_ui::Runtime::default(),
             splash: splash::Splash::default(),
@@ -223,6 +224,7 @@ impl SoundApp {
             import::step(self, ctx);
             updates_ui::tick(self, ctx);
             crate::delta_update::tick(self, ctx);
+            crate::release_feed::tick(self, ctx);
             crate::packages_ui::tick(self, ctx);
         }
         if !self.pointer_down {

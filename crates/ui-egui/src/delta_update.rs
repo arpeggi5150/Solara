@@ -1,8 +1,8 @@
 //! Delta updates in the app: download only what changed, check it, stage the new files, hand over
 //! to the standalone updater and quit.
 //!
-//! Update checks stay off ([`crate::updates_ui::UPDATE_CHECKS_ENABLED`]), so nothing here runs by
-//! itself: an update starts only when asked through the control channel
+//! An update starts from the Update button on the menu bar ([`crate::release_feed`], when the newest
+//! Solara-Releases release carries the delta from this version) or through the control channel
 //! (`app.delta_update {"manifest": <url or path of delta.json>, "sha256": <its SHA-256>}`). The app
 //! never writes into its own install folder; the updater does, after the app has exited.
 //! See `docs/delta-updates.md`.
