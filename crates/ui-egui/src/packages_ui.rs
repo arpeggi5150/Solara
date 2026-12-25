@@ -10,7 +10,14 @@
 //! it is unpacked; then the files are swapped in all or none. If any check fails, the installed
 //! version stays and the window says why. A copy installed for everyone (in Common Files) is
 //! changed through the updater, as an administrator. Control channel: `app.packages`,
-//! `app.packages.refresh`, `app.packages.install`, `app.packages.update`, `app.packages.remove`.
+//! `app.packages.refresh`, `app.packages.install`, `app.packages.update`, `app.packages.remove`,
+//! `app.packages.back`, `app.packages.automatic`.
+//!
+//! Plugins update by themselves (a switch in the window): Solara reads the index shortly after it
+//! starts and every six hours, and changes a plugin only when the index carries the maker's
+//! signature (`<index>.sig`), nothing plays, records or bounces, and no administrator is needed.
+//! The last two versions of each plugin stay on the computer; going back to one needs no network,
+//! and the version that was left isn't put in by itself again.
 
 #[cfg(target_arch = "wasm32")]
 use crate::SoundApp;
@@ -44,21 +51,28 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::mpsc::{Receiver, TryRecvError};
+    use std::time::{Duration, Instant};
 
     use egui::{RichText, vec2};
     use serde_json::{Value, json};
     use soundcraft_packages::install::{self, Found};
+    use soundcraft_packages::kept::Kept;
     use soundcraft_packages::roots::{self, Env, Os};
-    use soundcraft_packages::{DEFAULT_INDEX_URL, Index, InstalledPackage, Package, RECORD_NAME, Record, current_platform, is_newer};
+    use soundcraft_packages::{
+        AUTO_NAME, Auto, DEFAULT_INDEX_URL, Index, InstalledPackage, Package, RECORD_NAME, Record, UPDATE_KEY, current_platform, is_newer, is_signed,
+    };
 
     use crate::SoundApp;
 
     const VERSION: &str = env!("CARGO_PKG_VERSION");
+    /// The first look by itself, and the time between looks.
+    const FIRST_LOOK: Duration = Duration::from_secs(120);
+    const LOOK_EVERY: Duration = Duration::from_secs(6 * 3600);
 
     #[derive(Default)]
     pub(crate) struct Runtime {
@@ -68,7 +82,19 @@ mod native {
         /// The source the shown index was read from (relative downloads resolve against it).
         index_source: String,
         error: Option<String>,
-        fetch: Option<Receiver<Result<(Index, String), String>>>,
+        fetch: Option<Receiver<Result<Read, String>>>,
+        /// The shown index carries the maker's signature.
+        signed: bool,
+        /// Tests: check signatures against this key.
+        key_override: Option<String>,
+        auto: Option<Auto>,
+        next_look: Option<Instant>,
+        /// `id version` pairs tried by themselves in this run; one that failed waits for the next start.
+        tried: HashSet<String>,
+        /// The version each installed package can go back to, newest first.
+        kept: HashMap<String, Vec<String>>,
+        /// "Go back" was pressed once and waits for its confirmation: package id and version.
+        confirm: Option<(String, String)>,
         job: Option<Job>,
         /// The last outcome per package id, shown under its row.
         notes: HashMap<String, Note>,
@@ -77,7 +103,14 @@ mod native {
         /// Tests: install here instead of this account's plugin folder.
         pub(crate) root_override: Option<PathBuf>,
         swept: bool,
-        checked: Option<std::time::Instant>,
+        checked: Option<Instant>,
+    }
+
+    /// An index as it was read: from where, and whether its signature is good.
+    struct Read {
+        index: Index,
+        source: String,
+        signed: bool,
     }
 
     #[derive(Clone, Debug)]
@@ -93,6 +126,8 @@ mod native {
         Install,
         Update,
         Remove,
+        /// To a kept version.
+        Back,
     }
 
     impl Action {
@@ -101,6 +136,7 @@ mod native {
                 Action::Install => "install",
                 Action::Update => "update",
                 Action::Remove => "remove",
+                Action::Back => "back",
             }
         }
     }
@@ -129,6 +165,8 @@ mod native {
         previous: Option<InstalledPackage>,
         dir: PathBuf,
         updater: Option<PathBuf>,
+        /// The kept version [`Action::Back`] puts in.
+        back_to: Option<String>,
     }
 
     fn source(rt: &Runtime) -> String {
@@ -155,14 +193,67 @@ mod native {
         refresh(app);
     }
 
+    fn kept(dir: &Path) -> Kept {
+        Kept::new(dir.join("kept"))
+    }
+
+    fn auto(app: &mut SoundApp) -> &mut Auto {
+        let path = package_dir(app).map(|d| d.join(AUTO_NAME));
+        app.packages_rt.auto.get_or_insert_with(|| path.map(|p| Auto::read(&p)).unwrap_or_default())
+    }
+
+    fn save_auto(app: &SoundApp) {
+        if let (Some(dir), Some(a)) = (package_dir(app), &app.packages_rt.auto)
+            && let Err(e) = a.write(&dir.join(AUTO_NAME))
+        {
+            log::warn!("packages: {e}");
+        }
+    }
+
+    /// Something a plugin change must not disturb.
+    fn busy(app: &SoundApp) -> bool {
+        app.engine.transport.playing || app.engine.transport.recording || app.bounce.is_some()
+    }
+
+    /// Look for updates when it is time, and put in what may go in by itself, one package at a time.
+    fn by_itself(app: &mut SoundApp) {
+        if app.package_dir.is_none() || !auto(app).on {
+            return;
+        }
+        let now = Instant::now();
+        let due = *app.packages_rt.next_look.get_or_insert(now + FIRST_LOOK);
+        if now >= due {
+            app.packages_rt.next_look = Some(now + LOOK_EVERY);
+            refresh(app);
+        }
+        if !app.packages_rt.signed || app.packages_rt.fetch.is_some() || app.packages_rt.job.is_some() || busy(app) {
+            return;
+        }
+        let rt = &app.packages_rt;
+        let next = rt.index.iter().flat_map(|i| &i.packages).find(|p| {
+            state(rt, p) == State::UpdateAvailable
+                && rt.auto.as_ref().is_some_and(|a| a.may(&p.id, &p.version))
+                && !rt.tried.contains(&format!("{} {}", p.id, p.version))
+        });
+        let Some((id, version)) = next.map(|p| (p.id.clone(), p.version.clone())) else { return };
+        app.packages_rt.tried.insert(format!("{id} {version}"));
+        let root = app.packages_rt.found.get(&id).and_then(Option::as_ref).map(|f| f.root.clone());
+        if !root.is_some_and(|r| soundcraft_delta::swap::writable(&r)) {
+            log::info!("packages: {id} {version} needs an administrator, so it waits for a press on Update");
+        } else if let Err(e) = start(app, &id, Action::Update, None) {
+            log::warn!("packages: {id} {version}: {e}");
+        }
+    }
+
     fn refresh(app: &mut SoundApp) {
         if app.packages_rt.fetch.is_some() {
             return;
         }
         let src = source(&app.packages_rt);
+        let key = app.packages_rt.key_override.clone().unwrap_or_else(|| UPDATE_KEY.into());
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new().name("package-index".into()).spawn(move || {
-            let _ = tx.send(fetch_index(&src).map(|i| (i, src)));
+            let _ = tx.send(fetch_index(src, &key));
         });
         match spawned {
             Ok(_) => {
@@ -173,14 +264,17 @@ mod native {
         }
     }
 
-    fn fetch_index(src: &str) -> Result<Index, String> {
-        let bytes = if is_remote(src) {
+    fn fetch_index(source: String, key: &str) -> Result<Read, String> {
+        let sig = format!("{source}.sig");
+        let (bytes, sig) = if is_remote(&source) {
             let http = craft_update::Http::new(&format!("Solara/{VERSION}"))?;
-            http.get_bytes(src, 4 << 20)?.ok_or_else(|| "the package index wasn't found".to_string())?
+            let bytes = http.get_bytes(&source, 4 << 20)?.ok_or_else(|| "the package index wasn't found".to_string())?;
+            (bytes, http.get_bytes(&sig, 4096).ok().flatten())
         } else {
-            std::fs::read(src).map_err(|e| format!("couldn't read {src} ({e})"))?
+            (std::fs::read(&source).map_err(|e| format!("couldn't read {source} ({e})"))?, std::fs::read(&sig).ok())
         };
-        Index::parse(&bytes)
+        let signed = sig.is_some_and(|s| is_signed(&bytes, &String::from_utf8_lossy(&s), key));
+        Ok(Read { index: Index::parse(&bytes)?, source, signed })
     }
 
     fn is_remote(s: &str) -> bool {
@@ -189,11 +283,13 @@ mod native {
 
     /// Re-read the record and look for every package on this computer.
     fn rescan_found(app: &mut SoundApp) {
-        let record = match package_dir(app).map(|d| Record::read(&d.join(RECORD_NAME))) {
+        let mut readable = true;
+        let mut record = match package_dir(app).map(|d| Record::read(&d.join(RECORD_NAME))) {
             Some(Ok(r)) => r,
             Some(Err(e)) => {
                 log::warn!("packages: {e}");
                 app.packages_rt.error = Some(e);
+                readable = false;
                 Record::default()
             }
             None => Record::default(),
@@ -201,6 +297,7 @@ mod native {
         let (roots, _) = roots_env(&app.packages_rt);
         let platform = current_platform();
         let mut found = HashMap::new();
+        let mut adopted = false;
         if let Some(index) = &app.packages_rt.index {
             for p in &index.packages {
                 let f = install::detect(p, &platform, Os::current(), &roots, &record);
@@ -209,9 +306,25 @@ mod native {
                 {
                     install::sweep(&f.root, &f.bundles);
                 }
+                // One that Solara's installer put there is known from now on, so its next update can be undone.
+                if let Some(e) = f.as_ref().and_then(|f| install::adopt(p, f, &platform, Os::current())) {
+                    record.set(e);
+                    adopted = true;
+                }
                 found.insert(p.id.clone(), f);
             }
             app.packages_rt.swept = true;
+        }
+        if adopted
+            && readable
+            && let Some(dir) = package_dir(app)
+            && let Err(e) = record.write(&dir.join(RECORD_NAME))
+        {
+            log::warn!("packages: {e}");
+        }
+        if let Some(dir) = package_dir(app) {
+            let of = |p: &InstalledPackage| (p.id.clone(), kept(&dir).versions(&p.id, &p.version));
+            app.packages_rt.kept = record.packages.iter().map(of).collect();
         }
         app.packages_rt.found = found;
         app.packages_rt.record = Some(record);
@@ -266,6 +379,17 @@ mod native {
                 refresh(app);
                 Ok(json!({"started": true, "index": source(&app.packages_rt)}))
             }
+            "app.packages.automatic" => {
+                let on = p.get("value").and_then(Value::as_bool).ok_or("`value` (true or false) is required")?;
+                set_automatic(app, on);
+                Ok(json!({"automatic": on}))
+            }
+            "app.packages.back" => {
+                let id = p.get("id").and_then(Value::as_str).ok_or("`id` (the package id) is required")?;
+                let version = p.get("version").and_then(Value::as_str).ok_or("`version` (one of `kept`) is required")?;
+                start(app, id, Action::Back, Some(version.to_string()))?;
+                Ok(json!({"started": true}))
+            }
             "app.packages.install" | "app.packages.update" | "app.packages.remove" => {
                 let id = p.get("id").and_then(Value::as_str).ok_or("`id` (the package id) is required")?;
                 let action = match method {
@@ -273,11 +397,16 @@ mod native {
                     "app.packages.update" => Action::Update,
                     _ => Action::Install,
                 };
-                start(app, id, action)?;
+                start(app, id, action, None)?;
                 Ok(json!({"started": true}))
             }
             other => Err(format!("unknown method `{other}`")),
         }
+    }
+
+    fn set_automatic(app: &mut SoundApp, on: bool) {
+        auto(app).on = on;
+        save_auto(app);
     }
 
     fn status(app: &SoundApp) -> Value {
@@ -296,6 +425,7 @@ mod native {
                     "state": state(rt, p).id(),
                     "installed_version": f.and_then(|f| f.version.clone()),
                     "installed_in": f.map(|f| f.root.display().to_string()),
+                    "kept": rt.kept.get(&p.id).cloned().unwrap_or_default(),
                     "bundles": f.map(|f| f.bundles.clone()).unwrap_or_default(),
                     "download_bytes": p.download_bytes(&current_platform()),
                     "note": rt.notes.get(&p.id).map(|n| json!({"ok": n.ok, "text": n.text, "downloaded_bytes": n.downloaded})),
@@ -307,6 +437,8 @@ mod native {
         });
         json!({
             "index": source(rt),
+            "signed": rt.signed,
+            "automatic": rt.auto.as_ref().is_none_or(|a| a.on),
             "checking": rt.fetch.is_some(),
             "error": rt.error,
             "checked_secs_ago": rt.checked.map(|c| c.elapsed().as_secs()),
@@ -316,7 +448,7 @@ mod native {
         })
     }
 
-    fn start(app: &mut SoundApp, id: &str, action: Action) -> Result<(), String> {
+    fn start(app: &mut SoundApp, id: &str, action: Action, back_to: Option<String>) -> Result<(), String> {
         if app.packages_rt.job.is_some() {
             return Err("a package is already being changed; wait for it to finish".into());
         }
@@ -328,6 +460,9 @@ mod native {
             Action::Remove if found.is_none() => return Err(format!("{} isn't installed", pkg.name)),
             Action::Install | Action::Update if st == State::Unavailable => {
                 return Err(format!("{} has no download for this computer ({})", pkg.name, current_platform()));
+            }
+            Action::Back if !back_to.as_ref().is_some_and(|v| app.packages_rt.kept.get(id).is_some_and(|k| k.contains(v))) => {
+                return Err(format!("that version of {} isn't kept on this computer", pkg.name));
             }
             Action::Install if st == State::Installed => return Err(format!("{} {} is already installed", pkg.name, pkg.version)),
             _ => {}
@@ -345,6 +480,7 @@ mod native {
             previous,
             dir,
             updater: crate::delta_update::updater_path(),
+            back_to,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         let bytes = Arc::new(AtomicU64::new(0));
@@ -378,7 +514,17 @@ mod native {
             let version = w.found.as_ref().and_then(|f| f.version.clone()).unwrap_or_default();
             let change = install::plan_remove(&w.root, &bundles, stage, &version)?;
             swap_in(&change.plan, w.updater.as_deref(), stage)?;
+            kept(&w.dir).forget(&w.pkg.id);
             return Ok(Done { entry: None, downloaded: 0 });
+        }
+        let previous = w.previous.as_ref().filter(|p| p.root == w.root);
+        if let Some(version) = &w.back_to {
+            let (old, files) = kept(&w.dir).open(&w.pkg.id, version, &stage.join("files"))?;
+            let pkg = Package { version: old.version.clone(), downloads: Vec::new(), ..w.pkg.clone() };
+            let change = install::plan_install(&pkg, &files, &w.root, stage, previous)?;
+            swap_in(&change.plan, w.updater.as_deref(), stage)?;
+            kept(&w.dir).prune(&w.pkg.id, version);
+            return Ok(Done { entry: Some(InstalledPackage { root: w.root.clone(), ..old }), downloaded: 0 });
         }
         let platform = current_platform();
         let downloads = w.pkg.downloads_for(&platform);
@@ -409,7 +555,6 @@ mod native {
             bytes.store(downloaded, Ordering::Relaxed);
             unpacked.push(install::unpack(&dest, d, Os::current(), &stage.join("files"))?);
         }
-        let previous = w.previous.as_ref().filter(|p| p.root == w.root);
         let mut change = install::plan_install(&w.pkg, &unpacked, &w.root, stage, previous)?;
         // The bundles a copy put there by something else has, under other names, go too.
         if let Some(f) = w.found.as_ref().filter(|f| !f.recorded) {
@@ -418,7 +563,13 @@ mod native {
             change.plan.steps.extend(install::plan_remove(&w.root, &extra, stage, "")?.plan.steps);
         }
         change.plan.downloaded_bytes = downloaded;
+        if let Some(p) = previous
+            && !kept(&w.dir).save(p)?
+        {
+            log::info!("packages: {} {} was changed after it was installed, so it can't be kept", p.id, p.version);
+        }
         swap_in(&change.plan, w.updater.as_deref(), stage)?;
+        kept(&w.dir).prune(&w.pkg.id, &w.pkg.version);
         let entry = InstalledPackage {
             id: w.pkg.id.clone(),
             name: w.pkg.name.clone(),
@@ -478,6 +629,7 @@ mod native {
 
     /// Poll the index check and the running job.
     pub(crate) fn tick(app: &mut SoundApp, ctx: &egui::Context) {
+        by_itself(app);
         // Opened some other way than its menu (settings, `ui.set`): check the index once.
         if app.ui.show_packages && app.packages_rt.index.is_none() && app.packages_rt.fetch.is_none() && app.packages_rt.error.is_none() {
             refresh(app);
@@ -491,12 +643,18 @@ mod native {
             if let Some(r) = got {
                 app.packages_rt.fetch = None;
                 match r {
-                    Ok((index, src)) => {
-                        log::info!("packages: {} packages in {src}", index.packages.len());
-                        app.packages_rt.index = Some(index);
-                        app.packages_rt.index_source = src;
+                    Ok(r) => {
+                        log::info!(
+                            "packages: {} packages in {} ({})",
+                            r.index.packages.len(),
+                            r.source,
+                            if r.signed { "signed" } else { "not signed" }
+                        );
+                        app.packages_rt.index = Some(r.index);
+                        app.packages_rt.index_source = r.source;
+                        app.packages_rt.signed = r.signed;
                         app.packages_rt.error = None;
-                        app.packages_rt.checked = Some(std::time::Instant::now());
+                        app.packages_rt.checked = Some(Instant::now());
                         rescan_found(app);
                     }
                     Err(e) => {
@@ -529,6 +687,7 @@ mod native {
         let before = app.packages_rt.found.get(id).cloned().flatten().and_then(|f| f.version);
         let note = match done {
             Ok(d) => {
+                let now = d.entry.as_ref().map(|e| e.version.clone());
                 let mut record = app.packages_rt.record.clone().unwrap_or_default();
                 match d.entry {
                     Some(e) => record.set(e),
@@ -541,9 +700,20 @@ mod native {
                 // Solara's own plugin lists pick the change up now.
                 soundcraft_vst3_host::rescan();
                 soundcraft_clap_host::rescan();
-                let version = pkg.as_ref().map(|p| p.version.clone()).unwrap_or_default();
+                let version = now.unwrap_or_default();
+                // The version that was left by going back isn't put in by itself again, until it is asked for.
+                let left = &mut auto(app).left;
+                match (&before, action) {
+                    (Some(v), Action::Back) => left.insert(id.to_string(), v.clone()),
+                    _ => left.remove(id),
+                };
+                save_auto(app);
                 let text = match action {
                     Action::Remove => format!("{name} was removed."),
+                    Action::Back => format!(
+                        "{name} is version {version} again. {} won't go in by itself any more; the next newer one will.",
+                        before.as_deref().unwrap_or("The one before")
+                    ),
                     Action::Install => format!("{name} {version} was installed ({} downloaded).", size(d.downloaded)),
                     Action::Update => match &before {
                         Some(v) => format!("{name} was updated from {v} to {version} (only {name}: {} downloaded).", size(d.downloaded)),
@@ -556,7 +726,7 @@ mod native {
             Err(e) => {
                 let kept = match (&before, action) {
                     (Some(v), _) => format!(" {name} {v} is unchanged."),
-                    (None, Action::Remove) | (None, Action::Update) => format!(" {name} is unchanged."),
+                    (None, Action::Remove | Action::Update | Action::Back) => format!(" {name} is unchanged."),
                     (None, Action::Install) => String::new(),
                 };
                 let text = format!("{name} wasn't {}: {e}.{kept}", past(action));
@@ -573,6 +743,7 @@ mod native {
             Action::Install => "installed",
             Action::Update => "updated",
             Action::Remove => "removed",
+            Action::Back => "changed",
         }
     }
 
@@ -587,6 +758,10 @@ mod native {
         let mut open = true;
         let mut clicked: Option<(String, Action)> = None;
         let mut refresh_clicked = false;
+        let mut back: Option<(String, String)> = None;
+        let mut confirm = app.packages_rt.confirm.clone();
+        let mut automatic = auto(app).on;
+        let was = automatic;
         let t = crate::theme::Tokens::current();
         egui::Window::new("SolPlugs Packages")
             .open(&mut open)
@@ -622,7 +797,7 @@ mod native {
                     }
                     return;
                 };
-                egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 28.0).show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, true]).max_height(ui.available_height() - 52.0).show(ui, |ui| {
                     for p in &index.packages {
                         let st = state(rt, p);
                         let f = rt.found.get(&p.id).and_then(Option::as_ref);
@@ -652,6 +827,18 @@ mod native {
                                 ui.label(RichText::new(line).small().color(t.text_dim));
                                 if !p.homepage.is_empty() {
                                     ui.hyperlink_to(RichText::new("Releases").small(), &p.homepage);
+                                }
+                                for v in rt.kept.get(&p.id).into_iter().flatten().filter(|_| f.is_some()) {
+                                    let this = Some((p.id.clone(), v.clone()));
+                                    let label = if confirm == this { format!("Press again to go back to {v}") } else { format!("Go back to {v}") };
+                                    let button = egui::Button::new(RichText::new(label).small());
+                                    if ui.add_enabled(rt.job.is_none(), button).on_hover_text("It is kept on this computer; no download").clicked() {
+                                        if confirm == this {
+                                            back = confirm.take();
+                                        } else {
+                                            confirm = this;
+                                        }
+                                    }
                                 }
                                 if let Some(n) = rt.notes.get(&p.id) {
                                     ui.label(RichText::new(&n.text).small().color(if n.ok { t.text } else { t.meter_red }));
@@ -688,6 +875,13 @@ mod native {
                         ui.separator();
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut automatic, "Update by themselves")
+                        .on_hover_text("When nothing plays, records or bounces. The last two versions stay on this computer.");
+                    if rt.index.is_some() && !rt.signed {
+                        ui.label(RichText::new("This list isn't signed, so updates wait for a press on Update.").small().color(t.text_dim));
+                    }
+                });
                 let (_, user_root) = roots_env(rt);
                 if let Some(r) = user_root {
                     ui.label(
@@ -698,11 +892,16 @@ mod native {
                 }
             });
         app.ui.show_packages = open;
+        app.packages_rt.confirm = confirm.filter(|_| open);
+        if automatic != was {
+            set_automatic(app, automatic);
+        }
         if refresh_clicked {
             refresh(app);
         }
-        if let Some((id, action)) = clicked
-            && let Err(e) = start(app, &id, action)
+        let asked = clicked.map(|(id, a)| (id, a, None)).or(back.map(|(id, v)| (id, Action::Back, Some(v))));
+        if let Some((id, action, version)) = asked
+            && let Err(e) = start(app, &id, action, version)
         {
             app.packages_rt.notes.insert(id, Note { ok: false, text: e, downloaded: 0 });
         }
@@ -838,6 +1037,125 @@ mod native {
             assert_eq!(pkg_state(&app, "alpha")["state"], "not_installed");
             let record = Record::read(&dir.join("state").join(RECORD_NAME)).unwrap();
             assert_eq!(record.packages.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["beta"]);
+        }
+
+        /// The maker's key in these tests.
+        fn key() -> ring::signature::Ed25519KeyPair {
+            ring::signature::Ed25519KeyPair::from_seed_unchecked(&[9; 32]).unwrap()
+        }
+
+        fn b64(bytes: &[u8]) -> String {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        }
+
+        /// Reads a new index with one version of Alpha, then gives Solara the chance to act by itself.
+        fn publish(app: &mut SoundApp, ctx: &egui::Context, dir: &Path, version: &str, signed: bool) {
+            let index =
+                write_index(dir, &format!("{version}.json"), vec![version_of(dir, "alpha", "Alpha", version, format!("alpha {version}").as_bytes())]);
+            let bytes = std::fs::read(&index).unwrap();
+            let bytes = if signed { bytes } else { b"something else".to_vec() };
+            std::fs::write(format!("{index}.sig"), b64(key().sign(&bytes).as_ref())).unwrap();
+            command(app, "app.packages.refresh", &json!({"index": index})).unwrap();
+            settle(app, ctx);
+            assert_eq!(status(app)["signed"], signed);
+            tick(app, ctx);
+            settle(app, ctx);
+        }
+
+        #[test]
+        fn updates_by_itself_from_a_signed_index_and_goes_back() {
+            use ring::signature::KeyPair;
+            let dir = std::env::temp_dir().join(format!("solara-packages-auto-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let _tmp = Tmp(dir.clone());
+            let ctx = egui::Context::default();
+            let root = dir.join("plugins");
+            let bin =
+                root.join(roots::format_dir(Os::current(), soundcraft_packages::Format::Vst3)).join("Alpha.vst3/Contents/x86_64-win/Alpha.vst3");
+            let start_app = || {
+                let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+                app.package_dir = Some(dir.join("state"));
+                app.packages_rt.root_override = Some(root.clone());
+                app.packages_rt.key_override = Some(b64(key().public_key().as_ref()));
+                app
+            };
+            let installed = |app: &SoundApp| pkg_state(app, "alpha")["installed_version"].as_str().unwrap().to_string();
+            let mut app = start_app();
+
+            publish(&mut app, &ctx, &dir, "1.0.0", true);
+            assert_eq!(pkg_state(&app, "alpha")["state"], "not_installed", "nothing new goes in by itself");
+            command(&mut app, "app.packages.install", &json!({"id": "alpha"})).unwrap();
+            settle(&mut app, &ctx);
+
+            publish(&mut app, &ctx, &dir, "1.0.1", false);
+            assert_eq!(installed(&app), "1.0.0", "the signature isn't of this index");
+            app.engine.transport.playing = true;
+            publish(&mut app, &ctx, &dir, "1.0.1", true);
+            assert_eq!(installed(&app), "1.0.0", "not while it plays");
+            app.engine.transport.playing = false;
+            tick(&mut app, &ctx);
+            settle(&mut app, &ctx);
+            assert_eq!(installed(&app), "1.0.1");
+
+            command(&mut app, "app.packages.automatic", &json!({"value": false})).unwrap();
+            publish(&mut app, &ctx, &dir, "1.0.2", true);
+            assert_eq!(installed(&app), "1.0.1", "switched off");
+            command(&mut app, "app.packages.automatic", &json!({"value": true})).unwrap();
+            for v in ["1.0.2", "1.0.3"] {
+                publish(&mut app, &ctx, &dir, v, true);
+                assert_eq!(installed(&app), v);
+            }
+            assert_eq!(pkg_state(&app, "alpha")["kept"], json!(["1.0.2", "1.0.1"]), "the last two");
+
+            // Back two versions, without the network.
+            for v in ["1.0.0", "1.0.1", "1.0.2", "1.0.3"] {
+                std::fs::remove_file(dir.join(format!("alpha-{v}.zip"))).unwrap();
+            }
+            assert!(command(&mut app, "app.packages.back", &json!({"id": "alpha", "version": "1.0.0"})).is_err());
+            command(&mut app, "app.packages.back", &json!({"id": "alpha", "version": "1.0.1"})).unwrap();
+            settle(&mut app, &ctx);
+            assert_eq!(pkg_state(&app, "alpha")["note"]["ok"], true, "{:?}", pkg_state(&app, "alpha"));
+            assert_eq!((installed(&app), std::fs::read(&bin).unwrap()), ("1.0.1".into(), b"alpha 1.0.1".to_vec()));
+
+            // The version that was left stays out, also after a restart; the next one goes in.
+            let mut app = start_app();
+            publish(&mut app, &ctx, &dir, "1.0.3", true);
+            assert_eq!(installed(&app), "1.0.1");
+            publish(&mut app, &ctx, &dir, "1.0.4", true);
+            assert_eq!((installed(&app), std::fs::read(&bin).unwrap()), ("1.0.4".into(), b"alpha 1.0.4".to_vec()));
+
+            command(&mut app, "app.packages.remove", &json!({"id": "alpha"})).unwrap();
+            settle(&mut app, &ctx);
+            assert_eq!(pkg_state(&app, "alpha")["kept"], json!([]));
+            assert!(!dir.join("state/kept/alpha").exists());
+        }
+
+        #[test]
+        fn a_copy_put_there_by_the_installer_can_be_gone_back_to() {
+            let dir = std::env::temp_dir().join(format!("solara-packages-adopt-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let root = dir.join("plugins");
+            let vst3 = root.join(roots::format_dir(Os::current(), soundcraft_packages::Format::Vst3));
+            let bin = vst3.join("Alpha.vst3/Contents/x86_64-win/Alpha.vst3");
+            std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+            let _tmp = Tmp(dir.clone());
+            std::fs::write(&bin, b"alpha 1.0.0").unwrap();
+            let ctx = egui::Context::default();
+            let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+            app.package_dir = Some(dir.join("state"));
+            app.packages_rt.root_override = Some(root);
+
+            publish(&mut app, &ctx, &dir, "1.0.0", false);
+            assert_eq!(pkg_state(&app, "alpha")["state"], "installed");
+            publish(&mut app, &ctx, &dir, "1.0.1", false);
+            command(&mut app, "app.packages.update", &json!({"id": "alpha"})).unwrap();
+            settle(&mut app, &ctx);
+            assert_eq!(std::fs::read(&bin).unwrap(), b"alpha 1.0.1");
+            command(&mut app, "app.packages.back", &json!({"id": "alpha", "version": "1.0.0"})).unwrap();
+            settle(&mut app, &ctx);
+            assert_eq!(std::fs::read(&bin).unwrap(), b"alpha 1.0.0", "{:?}", pkg_state(&app, "alpha"));
         }
 
         #[test]

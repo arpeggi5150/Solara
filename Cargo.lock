@@ -4566,6 +4566,8 @@ dependencies = [
 name = "soundcraft-packages"
 version = "0.1.1"
 dependencies = [
+ "base64",
+ "ring",
  "serde",
  "serde_json",
  "soundcraft-delta",
@@ -4603,6 +4605,7 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.1.1"
 dependencies = [
+ "base64",
  "craft-ui",
  "craft-update",
  "egui",
@@ -4610,6 +4613,7 @@ dependencies = [
  "egui_kittest",
  "image",
  "log",
+ "ring",
  "serde",
  "serde_json",
  "soundcraft-au-host",
