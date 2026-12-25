@@ -1,15 +1,16 @@
 # SolPlugs packages
 
-_Updated 2026-12-24._
+_Updated 2026-12-25._
 
 Solara's plugin store: browse the SolPlugs package repository inside Solara, and install, update and
 remove plugins without leaving it. Window > SolPlugs Packages… (also in the app menu of every mode).
 
 ## The package index
 
-One JSON file, `index.json` at the root of [arpeggi5150/SolPlugs](https://github.com/arpeggi5150/SolPlugs),
-read from `https://raw.githubusercontent.com/arpeggi5150/SolPlugs/main/index.json`
-(`soundcraft_packages::DEFAULT_INDEX_URL`). It lists every package: id, name, version, a short
+One JSON file, `index.json` at the root of [arpeggi5150/SolPlugs](https://github.com/arpeggi5150/SolPlugs).
+Solara reads its signed copy, `solplugs/index.json` on the `registry` branch of ZeeCreations/shared-workflows
+(`soundcraft_packages::DEFAULT_INDEX_URL`), where `plugin-index.yml` checks and signs the index every hour;
+run it by hand to publish a change at once. The index lists every package: id, name, version, a short
 summary, vendor, a homepage (its releases page), and per platform and plugin format one zip with its
 URL, size and SHA-256, the bundle at the top of the zip (`Song Sense.vst3`) and the size and SHA-256
 of every file inside it. The format is documented in `crates/packages/src/index.rs`.

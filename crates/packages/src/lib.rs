@@ -31,8 +31,9 @@ pub use record::{InstalledBundle, InstalledPackage, RECORD_NAME, Record};
 pub use signed::{UPDATE_KEY, is_signed};
 pub use version::is_newer;
 
-/// The package index Solara reads by default: `index.json` on the SolPlugs repository's main branch.
-pub const DEFAULT_INDEX_URL: &str = "https://raw.githubusercontent.com/arpeggi5150/SolPlugs/main/index.json";
+/// The package index Solara reads by default: the signed copy of the SolPlugs repository's `index.json`,
+/// checked and signed every hour by `plugin-index.yml` in ZeeCreations/shared-workflows.
+pub const DEFAULT_INDEX_URL: &str = "https://raw.githubusercontent.com/ZeeCreations/shared-workflows/registry/solplugs/index.json";
 
 /// The platform tag packages are published for, such as `windows-x64`.
 pub fn current_platform() -> String {
