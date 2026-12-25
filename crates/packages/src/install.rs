@@ -332,6 +332,21 @@ pub fn detect(pkg: &Package, platform: &str, os: Os, roots: &[PathBuf], record: 
     None
 }
 
+/// The record entry of a copy found on this computer that is exactly the index's version (Solara's
+/// installer put it there), so that later changes know it and it can be kept. `None`: another version.
+pub fn adopt(pkg: &Package, found: &Found, platform: &str, os: Os) -> Option<InstalledPackage> {
+    if found.recorded || found.version.as_ref() != Some(&pkg.version) {
+        return None;
+    }
+    let of = |d: &Download| {
+        let path = bundle_rel(os, d.format, &d.bundle);
+        let files = d.files.iter().map(|f| FileEntry { path: format!("{}/{}", format_dir(os, d.format), f.path), ..f.clone() }).collect();
+        found.bundles.contains(&path).then_some(InstalledBundle { format: d.format, path, files })
+    };
+    let bundles = pkg.downloads_for(platform).into_iter().filter_map(of).collect();
+    Some(InstalledPackage { id: pkg.id.clone(), name: pkg.name.clone(), version: pkg.version.clone(), root: found.root.clone(), bundles })
+}
+
 /// The bundle is there with at least one real file (not only a removed copy still held open).
 fn exists(root: &Path, rel: &str) -> bool {
     safe_relative(rel).is_ok_and(|r| root.join(r).exists()) && walk(root, rel).is_ok_and(|files| !files.is_empty())

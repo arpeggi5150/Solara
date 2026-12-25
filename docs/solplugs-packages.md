@@ -1,6 +1,6 @@
 # SolPlugs packages
 
-_Updated 2026-11-17._
+_Updated 2026-12-24._
 
 Solara's plugin store: browse the SolPlugs package repository inside Solara, and install, update and
 remove plugins without leaving it. Window > SolPlugs Packages… (also in the app menu of every mode).
@@ -28,6 +28,10 @@ cargo xtask package-entry --index index.json --id song-sense --name "Song Sense"
 
 It hashes the zips and every file in them and checks the whole index as Solara does.
 
+`index.json.sig`, beside the index, is the base64 Ed25519 signature of the index's exact bytes, made
+with the release key of all Zee Creations programs (`soundcraft_packages::UPDATE_KEY` is its public
+half). Without a good signature the browser still works, but nothing is updated by itself.
+
 ## In Solara
 
 - The browser checks the index when it opens, and on Refresh. Each package shows its version, a
@@ -47,6 +51,17 @@ It hashes the zips and every file in them and checks the whole index as Solara d
 - What Solara installed is recorded in `%APPDATA%\Solara\Packages\packages.json`. A package put there
   by something else (Solara's installer, Song Sense's own setup) is found by its bundle names; its
   version is known when every file matches the index.
+- **Updating by themselves.** With "Update by themselves" on (the default), Solara reads the index two
+  minutes after it starts and every six hours, and updates the plugins that are already on the
+  computer. It does so only from a signed index, while nothing plays, records or bounces, and only
+  where no administrator is needed; the rest wait for a press on Update. New plugins never go in by
+  themselves.
+- **Going back.** Before a plugin is updated, the installed version is kept in
+  `%APPDATA%\Solara\Packages\kept`, the last two for each plugin. "Go back to 1.0.1" (pressed twice) puts it in again
+  without the network, hash-checked like a download. The version that was left doesn't go in by
+  itself again; the next newer one does. The switch and the versions that were left are in
+  `auto.json`. A version whose files were changed after they were installed isn't kept, and Remove
+  deletes what was kept.
 - Testing: point the browser at another index with the `SOLARA_PACKAGE_INDEX` environment variable
   or `app.packages.refresh {"index": "C:\\test\\index.json"}`. Download URLs in a local index may be
   paths relative to it.
